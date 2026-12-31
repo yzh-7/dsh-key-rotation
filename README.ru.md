@@ -8,7 +8,7 @@
   <a href="https://www.npmjs.com/package/@goodandready/dsh-key-rotation"><img src="https://img.shields.io/npm/v/@goodandready/dsh-key-rotation.svg?style=for-the-badge&color=6366f1&labelColor=1e1b4b" alt="npm version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/GooDAnDReaDY/dsh-key-rotation.svg?style=for-the-badge&color=10b981&labelColor=064e3b" alt="license"></a>
   <a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/DSH-Plugin-8b5cf6.svg?style=for-the-badge&labelColor=2e1065" alt="DSH Plugin"></a>
-  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node-20%2B-f59e0b.svg?style=for-the-badge&labelColor=451a03" alt="Node version"></a>
+  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node-18%2B-f59e0b.svg?style=for-the-badge&labelColor=451a03" alt="Node version"></a>
 </p>
 
 <!-- Обязательная кнопка перехода на витрину всех проектов -->
@@ -226,7 +226,24 @@ dsh-key-rotation:
 * **Отчеты об использовании и расходах (`lib/usage-report.js`)**: Учет суточного числа запросов и расчетной стоимости по каждому ключу с экспортом в CSV/JSON (`GET /dsh-key-rotation/usage`).
 * **Гистограмма задержек SLO (`lib/histogram.js`)**: Измерение времени до первого токена (TTFT) и расчет индекса здоровья пула (`0..100`).
 
+### 🎚️ 6. Адаптивная маршрутизация по TTFT и зависаниям
+* **Потоковая телеметрия по ключу (`lib/adaptive-latency.js`)**: фиксирует время до первого токена по первому контентному чанку (монотонные часы) и события `StreamStallError` для каждого ключа, затем считает EWMA TTFT и долю зависаний в скользящем окне затухания.
+* **Опциональный модификатор**: при `adaptiveLatencyRouting: true` (по умолчанию `false`) ключи, у которых EWMA TTFT выше `ttftDegradeThresholdMs` или накопилось `adaptiveLatencyMinSamples` зависаний, уходят в конец порядка попыток. Холодный старт (меньше `adaptiveLatencyMinSamples` замеров) и не-стриминговые запросы ключ не деградируют; штраф затухает по мере устаревания замеров в `adaptiveLatencyWindowMs` или при поступлении быстрых ответов.
+* **Наблюдаемость и отображение**: `/dsh-key-rotation/status` отдаёт по ключу `ttftEwmaMs`, `stallRate`, `adaptivePenalized`, трассировка выбора пишет `DEPRIORITIZED / ADAPTIVE_LATENCY`, а в строках провайдера показываются бейджи TTFT/stall под отдельным переключателем `showLatencyIndicators`.
+
+### 🎭 7. Shadow-режим (Dry-Run) политик
+* **Оценка без побочных эффектов (`lib/shadow-policies.js`)**: `shadowPolicies.preemptiveYield`, `shadowPolicies.cascade`, `shadowPolicies.budgetBlock` (по умолчанию выключены) вычисляют, как поступила бы политика, и записывают `SHADOW_PREEMPTIVE_YIELD`, `SHADOW_CASCADE` или `SHADOW_BUDGET_HIT` в трассировку выбора и счётчики `shadowHits` провайдера.
+* **Без изменения маршрута**: shadow preemptive yield сохраняет исходный порядок кандидатов, shadow cascade вычисляет целевой фоллбэк без вызова другого провайдера и без изменения состояния маршрутизации, а shadow budget block пропускает запрос без отказа (и в резолвере, и в периодическом sweep бюджета). При выключенном shadow поведение полностью совпадает с прежним.
+* **Статус и отображение**: `/dsh-key-rotation/status` отдаёт `shadowPolicies` и `shadowHits` (счётчики живут в рамках процесса и сбрасываются при рестарте); строка счётчиков в строке провайдера управляется `showShadowIndicators`.
+
 ---
+
+### 🧭 9. QoS-линии, авто-дрейн баланса, What-If Replay, TTL ключей и атрибуция источников
+- **QoS-линии трафика**: при `qosLanesEnabled: true` запросы классифицируются как `interactive`, `subagent` или `background` (по `qosLane`, маркерам субагента, `initiator`/`source` и тегам). Интерактивный чат первым получает `interactiveReservedKeysCount` резервных ключей и защищённую долю `interactiveReservedRatio` (по умолчанию 0.4) RPM/TPM-ёмкости. Фон/subagent используют общие ключи; при отсутствии интерактивной нагрузки в `shared-burst` свободная ёмкость может заимствоваться. При превышении фонового лимита запрос уходит в cascade к `backgroundCascadeTarget` (или настроенному `cascade`) либо завершается контролируемой ошибкой `QOS_BACKGROUND_THROTTLED`; одиночный ключ не создаёт deadlock для interactive. `/status` отдаёт `qosLanes`, `/metrics` экспортирует active/request/throttled/cascade по линиям.
+- **Авто-дрейн при низком балансе**: opt-in `balanceAutoDrainEnabled` (по умолчанию `false`). При балансе ниже `balanceDrainMinUsd` ключ переводится в обратимый drain (`KeyDrainManager`): активные стримы доигрываются, новые запросы выбирают другие ключи; пополнение выше порога + `balanceUndrainHysteresisUsd` автоматически снимает drain при `balanceAutoUndrainOnTopUp`. `balanceProtectLastKey` не дренит последний рабочий ключ без cascade. Запросы баланса идут через `safeFetchJson` с DNS/SSRF-проверкой, проверки кэшируются с интервалом `balanceCheckIntervalMs` (мин. 300000 мс); ошибки/`null`/неподдерживаемый провайдер не дренируют (fail-safe). Ручное обновление `/balance` сразу применяет ту же политику по свежему результату. Событие `BALANCE_LOW_DRAIN` отправляется через notify queue с суточной дедупликацией; причина видна в карточке ключа и чипе шапки.
+- **What-If Replay**: трассировка выбора сохраняет обезличенный снимок (opaque id кандидатов, key tails, веса/тиры, cooldown/draining/expiry/active/p95/остаток квоты — без сырых секретов). `POST /dsh-key-rotation/simulate` принимает `{ traceId, overrides: { strategy, weights, cascade, preemptiveSafetyMarginTokens, cooldownPeriodMs, ... } }` и офлайн возвращает `actual`, `simulated` и `changedSteps` без сетевых запросов (зафиксированные `FAILED`-шаги воспроизводятся как ошибки; `cooldownPeriodMs` меняет существующие cooldown и cooldown симулируемых ошибок); неизвестный/устаревший id → `404 trace-not-found`. В панели трассировки есть кнопка Replay / What-If и закрываемая по Escape сравнительная панель с локалями `en`/`zh`.
+- **TTL ключей и холодный Canary-зонд**: per-key `expiresAt` и `rotateAfterDays` (по `keys`) плюс `expiryWarnDays` (по умолчанию 7) дают эффективный срок, `daysLeft`/`expirySoon` в `/status`, бейдж предупреждения в строке ключа и суточные алерты на порогах 7/3/1 дней. Opt-in `canaryProbeEnabled` периодически проверяет до двух спящих ключей за тик (`canaryIdleThresholdMs`, `canaryIntervalMs`) бесплатным `/models`-пробником через `safeFetchJson`; явный `401`/`403` отзывает ключ и шлёт уведомление в notify queue, временные `5xx`/сетевые ошибки никогда не отзывают. Таймеры `unref()` и снимаются при dispose.
+- **Безопасная атрибуция источников**: `GET /dsh-key-rotation/usage` поддерживает `groupBy=provider|source|model` (JSON/CSV); теги вызывающих нормализуются в allowlist-формат (`interactive`, `subagent[:role]`, `cron`, `background`, `plugin|role|tool|agent:<id>`; неизвестные/PII → `other`) с лимитом `MAX_ATTRIBUTION_SOURCES_PER_DAY` (остаток → `other`), а бакеты хранят requests, input/output/cached tokens, ошибки 429/5xx и оценку стоимости с 30-дневной компакцией и персистентностью. CSV экранирует формульные префиксы (`=`, `+`, `-`, `@`, включая случай после ведущих пробелов) апострофом; невалидные `groupBy`/`days` → `400`, недоверенные запросы → `403`. В карточке провайдера добавлен компактный выбор группировки для CSV-экспорта.
 
 ## 🖥️ Панель управления в Web GUI
 
@@ -245,6 +262,7 @@ dsh-key-rotation:
 | **Отмена действий (5 сек)** | Всплывающая плашка отмены при случайном удалении ключа или пула. |
 | **Редактирование модельных пулов и квот токенов** | Управление списками ключей по моделям для каждого провайдера и настройка лимитов токенов с отображением расхода, остатка и таймера сброса. |
 | **График активности** | Наглядная статистика запросов и динамики использования ключей. |
+| **Адаптивная задержка и shadow-стратегии** | Настройки opt-in TTFT/stall адаптивной маршрутизации и dry-run shadow-политик, бейджи TTFT/stall в строках ключей и строка счётчиков shadow у провайдера (каждый индикатор можно отключить отдельно). |
 
 ---
 
@@ -269,12 +287,12 @@ dsh-key-rotation:
 2. **Обновить сейчас** — `POST` ставит точную последнюю npm-версию штатным `dsh plugin add`. Запрос принимается только с loopback и совпадающим same-origin `Origin`/`Host`; иначе `403`.
 3. После установки UI предлагает **перезапустить DSH**.
 
-Без `--force`, без raw shell и установки из worktree/DEV. Обновление — только по явному нажатию.
+Без `--force`, без raw shell и установки из worktree/DEV. Обновление — только по явному нажатию. Апдейтер определяет каталог профиля по тому же правилу, что и ядро DSH (`DSH_HOME`, иначе `~/.dsh`, далее `profiles/<name>`), учитывает явный `DSH_PROFILE_DIR` и отключает автоматическую установку, если выбранное имя профиля расходится с именем каталога.
 
 ## Требования
 
-- **DeepSeek Harness (DSH)**: `>=0.2.2-rc.1 <0.3.0-0`
-- **Node.js**: `>=20`
+- **DeepSeek Harness (DSH)**: `>=0.2.1-rc.2 <0.4.0-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`
+- **Node.js**: `>=18`
 - **Сервисы ядра**: `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-settings`, `@deepseek-ai/dsh-host-webserver`, `@deepseek-ai/dsh-session-projection`, `@deepseek-ai/dsh-credentials`
 
 ## 📦 Установка
@@ -317,10 +335,23 @@ dsh-key-rotation:
   quotaResetWindow:
     type: midnight_utc
     hour: 0
+  # Адаптивная маршрутизация по TTFT/stall (опционально)
+  adaptiveLatencyRouting: false
+  ttftDegradeThresholdMs: 3000
+  stallPenaltyWeight: 1
+  adaptiveLatencyMinSamples: 3
+  adaptiveLatencyWindowMs: 900000
+  showLatencyIndicators: true
+  # Shadow-политики (dry-run)
+  shadowPolicies:
+    preemptiveYield: false
+    cascade: false
+    budgetBlock: false
+  showShadowIndicators: true
   cascade:
     - provider: backup-provider-id
       model: your-backup-model-id
-  webhookUrl: "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
+  notifyWebhook: "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
   providers:
     - provider: your-primary-provider
       rpmLimit: 60
@@ -352,28 +383,116 @@ dsh-key-rotation:
 | `switchCodes` | `string[]` | `[QUOTA, RATE_LIMIT, ...]` | Список кодов ошибок, инициирующих немедленный переход на следующий ключ. |
 | `cooldownMs` | `number` | `60000` (1 мин) | Базовая длительность нахождения ключа в карантине (в мс). |
 | `concurrencyLimit` | `number` | `0` (отключено) | Лимит одновременных активных запросов на ключ (0 = без ограничений). |
-| `quotaResetWindow` | `object` | `null` | Календарное расписание сброса квот как для апстрима, так и для локальных квот токенов моделей (`midnight_utc`, `midnight_pst`, `rolling_24h`). |
+| `quotaResetWindow` | `object` | `{ type: 'midnight_utc', hour: 0 }` | Календарное расписание сброса квот как для апстрима, так и для локальных квот токенов моделей (`midnight_utc`, `midnight_pst`, `rolling_24h`). |
+| `adaptiveLatencyRouting` | `boolean` | `false` | Опциональная адаптивная сортировка: медленные или зависающие ключи уходят в конец порядка попыток. |
+| `ttftDegradeThresholdMs` | `number` | `3000` | Порог EWMA TTFT: выше него ключ штрафуется после накопления достаточного числа замеров. |
+| `stallPenaltyWeight` | `number` | `1` | Вес доли зависаний в оценке штрафа (`0` отключает штраф за stall). |
+| `adaptiveLatencyMinSamples` | `number` | `3` | Минимум замеров до применения штрафа по TTFT или stall (безопасный холодный старт). |
+| `adaptiveLatencyWindowMs` | `number` | `900000` | Скользящее окно и интервал затухания замеров TTFT/stall по ключу. |
+| `showLatencyIndicators` | `boolean` | `true` | Показывать бейджи TTFT и stall в строках ключей провайдера (только отображение). |
+| `shadowPolicies` | `object` | `{preemptiveYield:false,cascade:false,budgetBlock:false}` | Dry-run оценка политик: счётчики shadow без перестановки, блокировки или каскада. |
+| `showShadowIndicators` | `boolean` | `true` | Показывать строку счётчиков shadow в строках провайдера (только отображение). |
+| `providers[].adaptiveLatencyRouting` | `boolean` | наследуется | Переопределение адаптивной маршрутизации на уровне провайдера. |
+| `providers[].ttftDegradeThresholdMs` | `number` | наследуется | Переопределение порога TTFT на уровне провайдера. |
+| `providers[].stallPenaltyWeight` | `number` | наследуется | Переопределение веса штрафа за stall на уровне провайдера. |
+| `providers[].adaptiveLatencyMinSamples` | `number` | наследуется | Переопределение минимума замеров на уровне провайдера. |
+| `providers[].adaptiveLatencyWindowMs` | `number` | наследуется | Переопределение окна затухания на уровне провайдера. |
 | `cascade` | `array` | `[]` | Цепочка резервных провайдеров при исчерпании всех ключей основного пула. |
-| `webhookUrl` | `string` | `""` | URL вебхука для интерактивных алертов в Telegram, Discord или Slack. |
+| `notifyWebhook` | `string` | `""` | URL вебхука для интерактивных алертов в Telegram, Discord или Slack. |
 | `providers` | `array` | `[]` | Список настроек провайдеров `{ provider, keys, rpmLimit, tpmLimit, models }`. |
 | `providers[].models` | `object` | `{}` | Модельные подпулы: `{ <model>: { keys: [...], weights: [...], quotas: { <REF>: { tokenLimit } } } }`. Модельный пул может содержать ключи, отсутствующие в базовом пуле. |
 | `providers[].models.<model>.quotas` | `object` | `{}` | Локальные бюджеты токенов по ключам. Если не указано — без ограничений. См. [Токен-квоты на пару «модель × ключ»](#токен-квоты-на-пару-модель--ключ). |
+
+#### Дополнительные глобальные параметры
+
+| Параметр | Тип | По умолчанию | Описание |
+|---|---|---|---|
+| `maxCooldownMs` | `number` | не задано | Верхний предел кулдауна ключа (мс). |
+| `notifyThreshold` | `number` | `3` | Порог исчерпаний пула до отправки вебхука. |
+| `selfHealCooldown` / `selfHealIdleMs` | `boolean` / `number` | `true` / `3600000` | Периодическое снятие кулдауна простаивающих ключей и порог простоя (мс). |
+| `latencyEnabled` / `latencyWindow` | `boolean` / `number` | `true` / `200` | Запись гистограмм задержек по ключам и размер окна выборки. |
+| `rateLimitThreshold` / `proactiveRateLimitGuard` | `number` / `boolean` | `0.1` / `true` | Доля остатка лимита и общий выключатель проактивной паузы. |
+| `selfHealingIntervalMinutes` | `number` | `30` | Интервал самоисцеления (минуты). |
+| `routingStrategy` | `string` | `round-robin` | Стратегия по умолчанию: `round-robin`, `least-loaded`, `lowest-latency`, `sticky`, `tier-priority`. |
+| `rpmLimit` / `tpmLimit` | `number` | `0` / `0` | Глобальные лимиты RPM / TPM на ключ (0 = выкл.). |
+| `webhookActionToken` | `string` | `""` | Секретный токен интерактивных вебхук-колбэков (маскируется). |
+| `expiryWarnDays` | `number` | `7` | Предупреждать об истечении ключа за N дней. |
+| `switchNotify` / `switchNotifyThrottleMs` | `boolean` / `number` | `false` / `60000` | Вебхук при переключении ключа и минимальный интервал (мс). |
+| `maxDurationMs` / `maxAttempts` | `number` | `0` / `0` | Бюджет длительности / попыток на запрос (0 = без лимита). |
+| `persistenceEnabled` / `persistencePath` | `boolean` / `string` | `true` / `""` | Сохранение состояния между рестартами и путь к файлу состояния. |
+| `proactiveHealthProbing` / `proactiveProbeIntervalMs` | `boolean` / `number` | `false` / `60000` | Периодические пробы простаивающих ключей и интервал (мс). |
+| `microThrottling` / `microThrottleMaxMs` | `boolean` / `number` | `false` / `1000` | Короткое ожидание вместо пропуска у границы окна; максимум (мс). |
+| `earlyWarningNotify` / `earlyWarningKeyThreshold` | `boolean` / `number` | `false` / `0.25` | Вебхук при падении доли здоровых ключей ниже порога. |
+| `warnBelowHealthy` | `number` | `0` | Порог предупреждения о низком здоровье пула (0 = выкл.). |
+| `latencySloMs` | `number` | `0` | Порог SLO задержки в мс (0 = выкл.). |
+| `stallDetectionEnabled` / `stallTimeoutMs` / `stallInitialTimeoutMs` | `boolean` / `number` / `number` | `true` / `15000` / `30000` | Watchdog зависаний потока и таймауты между чанками / до первого чанка (мс). |
+| `preemptiveRotationEnabled` / `preemptiveSafetyMarginTokens` / `preemptiveSafetyMarginRequests` | `boolean` / `number` / `number` | `true` / `4000` / `2` | Предиктивная ротация при малом остатке квоты; запасы токенов и запросов. |
+| `cacheAffinityEnabled` / `cacheAffinityTtlMs` / `cacheAffinityPrefixChars` | `boolean` / `number` / `number` | `true` / `300000` / `2048` | Cache-affinity по префиксу промпта, TTL и длина префикса. |
+| `subagentPartitionsEnabled` / `subagentReservedKeysCount` / `subagentPartitionStrategy` / `subagentMaxConcurrencyPerKey` | `boolean` / `number` / `string` / `number` | `true` / `0` / `shared-burst` / `2` | Партиции субагентов, резерв интерактивных ключей, стратегия и лимит на ключ. |
+| `qosLanesEnabled` / `interactiveReservedKeysCount` / `interactiveReservedRatio` | `boolean` / `number` / `number` | `false` / `1` / `0.4` | QoS-линии: резерв ключей и доля квоты под interactive (0–0.95). |
+| `backgroundCascadeTarget` / `showQosIndicators` | `string` / `boolean` | `""` / `true` | Цель cascade для background-линии; переключатель QoS-индикаторов. |
+| `balanceAutoDrainEnabled` / `balanceDrainMinUsd` / `balanceCheckIntervalMs` | `boolean` / `number` / `number` | `false` / `1` / `300000` | Авто-дрейн при низком балансе (USD); интервал кэшированной проверки (мин. 300000 мс). |
+| `balanceAutoUndrainOnTopUp` / `balanceUndrainHysteresisUsd` / `balanceProtectLastKey` | `boolean` / `number` / `boolean` | `true` / `0.25` / `true` | Авто-возврат после пополнения с гистерезисом; защита последнего рабочего ключа без cascade. |
+| `canaryProbeEnabled` / `canaryIdleThresholdMs` / `canaryIntervalMs` | `boolean` / `number` / `number` | `false` / `604800000` / `3600000` | Холодный canary-зонд спящих ключей (бесплатный `/models`; 401/403 отзывает). |
+
+#### Поля записи провайдера
+
+| Параметр | Тип | По умолчанию | Описание |
+|---|---|---|---|
+| `providers[].weights` / `tiers` | `number[]` | `[]` | Веса round-robin / уровни приоритета по `keys`. |
+| `providers[].paused` / `revoked` | `boolean[]` | `[]` | Флаги паузы / отзыва по ключам. |
+| `providers[].expiresAt` | `(number\|string)[]` | `[]` | Сроки действия ключей (метка времени/ISO). |
+| `providers[].tags` / `labels` | `string[]` | `[]` | Теги провайдера и подписи ключей. |
+| `providers[].pinnedRef` | `string` | `""` | Закреплённый ключ, выбираемый первым. |
+| `providers[].costBudgetDaily` / `costBudgetWeekly` / `pauseOnBudget` | `number` / `number` / `boolean` | не задано / не задано / `false` | Дневной/недельный бюджет USD и пауза при превышении. |
+| `providers[].cooldownMs` / `maxCooldownMs` | `number` | наследуется | Кулдаун провайдера и верхний предел (мс). |
+| `providers[].routingStrategy` | `string` | наследуется | Переопределение стратегии маршрутизации. |
+| `providers[].proactiveRateLimitGuard` | `boolean` | наследуется | Переопределение проактивной защиты лимитов. |
+| `providers[].rpmLimit` / `tpmLimit` | `number` | наследуется | Лимиты RPM / TPM на ключ у провайдера. |
+| `providers[].stallDetectionEnabled` / `stallTimeoutMs` / `stallInitialTimeoutMs` | `boolean` / `number` / `number` | наследуется | Переопределения watchdog зависаний. |
+| `providers[].preemptiveRotationEnabled` / `preemptiveSafetyMarginTokens` / `preemptiveSafetyMarginRequests` | `boolean` / `number` / `number` | наследуется | Переопределения предиктивной ротации. |
+| `providers[].cacheAffinityEnabled` / `cacheAffinityTtlMs` / `cacheAffinityPrefixChars` | `boolean` / `number` / `number` | наследуется | Переопределения cache-affinity. |
+| `providers[].subagentPartitionsEnabled` / `subagentReservedKeysCount` / `subagentPartitionStrategy` / `subagentMaxConcurrencyPerKey` | `boolean` / `number` / `string` / `number` | наследуется | Переопределения партиций субагентов. |
+| `providers[].models.<model>.keys` / `weights` | `string[]` / `number[]` | `[]` | Ключи и веса модельного подпула. |
+| `providers[].models.<model>.rpmLimit` / `tpmLimit` | `number` | наследуется | Лимиты RPM / TPM на ключ у модели. |
+| `providers[].rotateAfterDays` / `providers[].expiryWarnDays` | `number[]` / `number` | `[]` / наследуется | TTL по возрасту ключа (по `keys`) и окно предупреждения об истечении. |
+| `providers[].qosLanesEnabled` / `interactiveReservedKeysCount` / `interactiveReservedRatio` / `backgroundCascadeTarget` | `boolean` / `number` / `number` / `string` | наследуется | Переопределения QoS-линий провайдера. |
+| `providers[].balanceAutoDrainEnabled` / `balanceDrainMinUsd` / `balanceCheckIntervalMs` / `balanceAutoUndrainOnTopUp` / `balanceUndrainHysteresisUsd` / `balanceProtectLastKey` | `boolean` / `number` / `number` / `boolean` / `number` / `boolean` | наследуется | Переопределения авто-дрейна баланса. |
+| `providers[].canaryProbeEnabled` / `canaryIdleThresholdMs` / `canaryIntervalMs` | `boolean` / `number` / `number` | наследуется | Переопределения холодного canary-зонда. |
 
 ---
 
 ## 🔌 Справочник HTTP Bridge API
 
-Все служебные маршруты требуют локальной авторизации (`127.0.0.1` / `::1`) и проверки Same-Origin:
+Все служебные маршруты требуют локальной авторизации (`127.0.0.1` / `::1`) и проверки Same-Origin (если не указано, что используется токен):
 
 | Маршрут | Метод | Описание |
 |---|---|---|
-| `/dsh-key-rotation/status` | `GET` | Текущий снимок состояния здоровья, активных ключей и кулдаунов. Модельные подпулы возвращаются как отдельные записи с полем `model`, а каждый ключ содержит `modelQuota` (`null` = без ограничений). |
-| `/dsh-key-rotation/config` | `GET` / `PUT` | Чтение и изменение активных параметров ротации и пулов провайдеров. |
-| `/dsh-key-rotation/key` | `PUT` / `DELETE` | Добавление, обновление или удаление ключей в хранилище и пуле. |
-| `/dsh-key-rotation/reset` | `POST` | Мгновенный сброс всех кулдаунов и возврат ключей в статус `ready`. |
-| `/dsh-key-rotation/test-matrix` | `POST` | Запуск параллельного тестирования всей матрицы ключей и моделей. |
-| `/dsh-key-rotation/usage` | `GET` | Получение сводного отчета использования в формате JSON или CSV (`?format=csv`). |
-| `/dsh-key-rotation/webhook-action` | `POST` | Обработка интерактивных действий от кнопок в Telegram/Slack (`Authorization: Bearer` или `X-Telegram-Bot-Api-Secret-Token`). |
+| `/dsh-key-rotation/status` | `GET` | Текущий снимок состояния здоровья, активных ключей и кулдаунов. Модельные подпулы возвращаются как отдельные записи с полем `model`, а каждый ключ содержит `modelQuota` (`null` = без ограничений). Также отдаёт по ключу `ttftEwmaMs`, `stallRate`, `adaptivePenalized`, `daysLeft`/`expirySoon`, `draining`/`drainReason`, настройки адаптивной маршрутизации провайдера, `shadowPolicies`, `shadowHits`, `qosLanes`, `attribution` и переключатели `showLatencyIndicators` / `showShadowIndicators` / `showQosIndicators`. |
+| `/dsh-key-rotation/health` | `GET` | Liveness и агрегированные счётчики здоровья (включая draining-ключи и причины дрейнa). |
+| `/dsh-key-rotation/usage` | `GET` | Сводные метрики использования в JSON или CSV (`?format=csv`); параметры `days` (1–90), `format`, `provider` и `groupBy=provider|source|model` (атрибуция с токенами, кэшем, 429/5xx и стоимостью; CSV защищён от инъекций). Невалидные параметры → 400. |
+| `/dsh-key-rotation/snapshot` | `GET` / `POST` | Чтение снимка состояния или импорт валидированного снимка. |
+| `/dsh-key-rotation/config` | `GET` / `PUT` / `DELETE` | Чтение, изменение или сброс активных параметров ротации и пулов. |
+| `/dsh-key-rotation/key` | `PUT` / `DELETE` | Добавление, обновление или удаление ключей в хранилище и пуле (`GET` возвращает 403). |
+| `/dsh-key-rotation/reset` | `POST` | Мгновенный сброс кулдаунов, adaptive-замеров и ошибок пула с возвратом ключей в `ready`. |
+| `/dsh-key-rotation/import` | `POST` | Импорт пулов провайдеров по HTTPS с SSRF/DNS-валидацией (≤1 МиБ). |
+| `/dsh-key-rotation/discover` | `GET` | Сканирование `~/.dsh/.credentials.yaml` и env на нераспределённые ключи. |
+| `/dsh-key-rotation/auto-import` | `POST` | Импорт найденных ключей в пулы провайдеров. |
+| `/dsh-key-rotation/test` | `POST` | Проверка одного ключа/модели через изолированную песочницу. |
+| `/dsh-key-rotation/sandbox-cache` | `GET` | Кэш результатов песочницы. |
+| `/dsh-key-rotation/test-matrix` | `GET` / `POST` | Параллельная проверка всех ключей и моделей. |
+| `/dsh-key-rotation/preset-limits` | `GET` / `POST` | Поиск преднастроенных лимитов известных моделей. |
+| `/dsh-key-rotation/balance` | `GET` / `POST` | Чтение кэша или обновление балансов провайдеров. |
+| `/dsh-key-rotation/drain` | `GET` / `POST` / `DELETE` | Плавный вывод ключа из ротации без сброса активных сессий. |
+| `/dsh-key-rotation/trace` | `GET` / `DELETE` | Чтение и очистка трейсов выбора ключей. |
+| `/dsh-key-rotation/simulate` | `POST` | Симуляция маршрутизации и отказоустойчивости; с `{ traceId, overrides }` офлайн воспроизводит обезличенный снимок трассировки и возвращает `actual`, `simulated`, `changedSteps` (`404 trace-not-found` для неизвестного/устаревшего id). |
+| `/dsh-key-rotation/diag` | `GET` / `POST` | Чтение или добавление диагностического буфера. |
+| `/dsh-key-rotation/metrics` | `GET` | Экспорт метрик производительности и задержек. |
+| `/dsh-key-rotation/export` | `GET` / `POST` | Экспорт маскированной или зашифрованной (AES-256-GCM) конфигурации. |
+| `/dsh-key-rotation/config-import` | `POST` | Импорт и расшифровка конфигурации с валидацией. |
+| `/dsh-key-rotation/quick-action` | `POST` | Быстрые действия из чата: pin, pause, reset, skip. |
+| `/dsh-key-rotation/webhook-action` | `POST` | Интерактивные действия Telegram/Slack (`Authorization: Bearer` или `X-Telegram-Bot-Api-Secret-Token`, timing-safe). |
+| `/api/dsh-key-rotation/update` | `GET` / `HEAD` / `POST` | Статус апдейтера (trusted loopback same-origin read guard) или установка точной последней версии через DSH CLI (`isTrustedUpdateRequest`). |
 
 ---
 

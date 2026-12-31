@@ -1,26 +1,95 @@
-## 0.8.103 (2026-12-14)
+## 0.8.109 (2026-12-29)
 
-- Fix (#656): runtime state ?????? ?? ??????? ? process.cwd(). ??? ?????? DSH_HOME ???????????? ~/.dsh; ????????????? persistencePath ?????????? ?? DSH home, ? ??? dataDir ???????????.
-- Test: regression-???? ?? fallback, ?????????????/?????????? ???? ? ?????????? cwd ? lifecycle.
+### Added
+- QoS traffic lanes (#673): `qosLanesEnabled` with `interactive` / `subagent` / `background` classification, reserved interactive keys (`interactiveReservedKeysCount`), protected RPM/TPM quota share (`interactiveReservedRatio`), shared-burst idle borrowing, background cascade target/controlled `QOS_BACKGROUND_THROTTLED`, `/status` `qosLanes`, `/metrics` per-lane counters and card controls.
+- Balance auto-drain (#674): opt-in `balanceAutoDrainEnabled`, `balanceDrainMinUsd`, cached `balanceCheckIntervalMs` (≥300000 ms), hysteresis auto-undrain, last-key protection, `safeFetchJson`-based balance requests, `BALANCE_LOW_DRAIN` notifications and drain reason in key cards/header chip.
+- What-If Replay (#675): sanitized trace snapshots, offline `POST /simulate {traceId, overrides}` returning `actual`/`simulated`/`changedSteps`, `404 trace-not-found`, Replay button and Escape-dismissible comparison modal (en/zh).
+- Key TTL and cold canary probes (#676): `expiresAt` + `rotateAfterDays` / `expiryWarnDays` effective expiry, `daysLeft`/`expirySoon` in `/status`, 7/3/1-day alerts, opt-in `canaryProbeEnabled` with free `/models` probes that revoke only on 401/403.
+- Source attribution (#678): safe caller tags, 32 sources/day cap with `other`, per-source/model buckets with persistence and 30-day compaction, `/usage?groupBy=provider|source|model` JSON/CSV with CSV injection protection, UI usage group selector.
+
+### Fixed (audit #694–#701)
+- QoS classifier maps `subagent:`/`subtask:` callerSource prefixes to the subagent lane; resolver selections now record QoS window/request counters (#694, #699).
+- What-If replay captures all pool candidates with their paused/revoked/broken/draining/expired/quota/capability state, replays captured FAILED steps, honors `cooldownPeriodMs` and synthetic `cascade` providers, and no longer pollutes the default trace store (#696, #700, #701).
+- Manual `/balance` refreshes apply the auto-drain/undrain policy immediately from the fresh balance result (#697).
+- Canary lifecycle enforces a global budget of two sleeping keys per tick across pools and uses `safeFetchJson` for its free `/models` probe (#698).
+- Attribution tags use an allowlist format (unknown/PII strings map to `other`), model buckets cap at 64/day, and CSV formula guarding also catches leading whitespace (#695).
+
+### Changed
+- Client bundle grows to 178,966 B (still ≤190,000 B target / 262,144 B hard limit) with new en/zh settings, badges, replay modal and usage group selector.
+- `checkProviderBalance` now routes through `safeFetchJson` and forwards headers to injected fetch implementations; `safeFetchJson` forwards headers on the mock transport path.
+
+## 0.8.108 (2026-12-29)
+
+### Added
+- Adaptive TTFT/stall key routing (#672): opt-in `adaptiveLatencyRouting` with per-key EWMA TTFT and stall-rate ordering over a decay window, `/status` metrics, selection-trace reasons, card settings and independently gated TTFT/stall indicators.
+- Shadow (dry-run) policies (#677): `shadowPolicies.{preemptiveYield,cascade,budgetBlock}` record `SHADOW_*` hits and `shadowHits` counters without changing routing, pausing keys or cascading, with `/status` exposure and independently gated counter display.
+
+### Changed
+- WebUI bundle unloading (#671): client build compacts whitespace while keeping identifiers stable; shared `abortTimeout`/`modalShell` helpers, dead CSS/locale cleanup; `lib/client.js` is ~166 KB (166,234 B after audit localization; target ≤ 190,000 B) enforced by `pack-check` alongside the 262,144 B hard limit.
+
+### Fixed
+- Updater profile resolution (#668): honors `DSH_HOME`, named profiles, explicit `DSH_PROFILE_DIR`, empty `DSH_HOME`, and disables auto-update on profile name/directory conflict.
+- Suppressed-error hygiene (#667): remaining silent catch handlers use `noteSuppressed`, `bestEffort` guards logger recursion and redacts secrets, with failure-input tests and an empty-catch AST scan.
+- Maximum audit hardening (#682–#691):
+  - Persistence restore ignores ephemeral `keyOutcomes` in `hasPoolActivity` (#682) and persists `shadowHits`; adaptive resolver resets the positional round-robin cursor after adaptive reordering and avoids double shadow counts inside request-scoped rotation (#683).
+  - Adaptive/shadow dry-run evaluations no longer write into the fail-event ring or skew 24h cooldown analytics (#684); budget shadow sweep is daily-deduped per provider (#685).
+  - Updater GET/HEAD now require `isTrustedUpdateReadRequest` (loopback Host, update header, same-origin/no-cross-site, rejects non-loopback forwarding) (#686).
+  - Reset clears adaptive outcome samples; single-key shadow preemptive yield records hits; card numeric fields fall back to defaults instead of saving 0; paused-by-budget badge respects shadow mode (#687).
+  - README triad ([EN](README.md)/[RU](README.ru.md)/[ZH](README.zh.md)), DESIGN, index.md and AGENTS.md synchronized: `notifyWebhook`, engines, defaults, full config/route tables, bundle size, route policy, Russian GUI row (#688).
+  - `src/types/config.ts` + `lib/index.d.ts` updated to the live schema (62 global / 38 provider fields, adaptive/shadow settings, corrected `QuotaWindowType`/`notifyWebhook`) (#689).
+  - Tests strengthened: AST scanner catches `void 0` and self-referencing `if` catch bodies, new client control/gating checks, en/zh dictionary parity + literal `t()` key coverage, updater handler guard, persistence/reset/cursor/event-ring regressions (#690).
+  - Hygiene: auto-import writes `routingStrategy`; config bridge and updater register inside `ctx.effect`; shared `CONFIG_PATH`/`UPDATE_PATH`; unused exports/import removed; user-facing client errors localized via en/zh keys (#691).
+
+## 0.8.107 (2026-12-27)
+
+### Compatibility
+- DSH `0.4.0-rc.1`: `engines.dsh` and DSH `@deepseek-ai/dsh-*` peer ranges extended with `>=0.4.0-rc.1 <0.5.0-0` while preserving 0.2/0.3 support (#679).
+- Verified DSH 0.4 runtime/UI contracts and added semver regression coverage.
+
+## [0.8.106] - 2026-12-24
+
+### Added
+- Vendored internal dsh-plugin-kit 0.2.0 into lib/kit/ (no runtime package dependency).
+- Standard files and scripts/dsh-plugin-check.mjs; npm run check:self.
 
 # Changelog
+## 0.8.105 (2026-12-19)
+
+- DSH 0.3 Desktop (#664): write routes accept the admitted owner Peer from DSH 0.3 WebServer; one-click updater accepts the owner peer; legacy Desktop/requestRejection paths remain.
+- Hygiene (#665): replaced 21 silent error-suppression sites with debug/noteSuppressed logging in source and rebuilt client.
+
+
+## 0.8.104 (2026-12-17)
+
+### Fixed
+- **Docs Drift, CHANGELOG Encoding & Release Traceability (#658, #659, #660, #661)**:
+  - `index.md` synced with the released tree: Release line, test count (1113) and tarball allowlist (97 files); the `npm run check` drift guard is green on `main` (#658).
+  - `CHANGELOG.md` structure restored (`# Changelog` first line), 0.8.99–0.8.103 entries rewritten in English, the 0.8.103 entry restored from the Gitea Release body and the lost `engines.dsh` token in 0.8.101 restored (#659).
+  - Release traceability completed (#660): Gitea tag `v0.8.101` at `b5cc43e`, Gitea Releases for `v0.8.101`/`v0.8.102`, GitHub mirror tag and Release `v0.8.103` on sanitized commit `0d24e22`; `DESIGN.md` updated with verified facts; `tools/verify-release.mjs --all` verifies every CHANGELOG version tag and `package.json` match (with regression test).
+  - Removed accidentally committed `package-lock.json` (−2004 lines) and gitignored it; pnpm-only lockfile rule documented in `AGENTS.md` and `index.md` (#661).
+
+## 0.8.103 (2026-12-14)
+
+- Fix (#656): runtime state no longer falls back to `process.cwd()`. With an empty `DSH_HOME`, the DSH home (`~/.dsh`) is used instead; a relative `persistencePath` resolves against the DSH home and is refused when no data dir is available.
+- Test: regression covers the fallback, relative/absolute paths, and forbids `cwd` state in the lifecycle.
+
 ## 0.8.102 (2026-12-13)
 
-- Fix: распознавание смены ключа больше не срабатывает на произвольных числах и единицах измерения. Из `SWITCHABLE_MESSAGE_PATTERN` убраны голое `\b5\d\d\b` и `\b(?:rpm|tpm)\b`: 5xx учитывается только в контексте (`http|status|code|error`), а без контекста — только если за числом не идёт единица (`ms|s|tokens|chars|bytes|kb|mb|px`); `rpm`/`tpm` требуют слова `limit|quota|exceeded|reached|throttled`. Тесты на «512 tokens», «500 ms», «rpm settings» и обратные случаи (Fixes: #653).
-- Fix: `peerDependencies` для `@deepseek-ai/dsh-llm` дополнен `>=0.3.0-alpha.1 <0.4.0-0` (Fixes: #652).
-- Chore: удалён устаревший worktree `fix/q19` (доказано `merge-base --is-ancestor`), корневой checkout приведён к `main`; дрейф прав на root-owned файлах зафиксирован в #654 (Fixes: #654).
+- Fix (#653): key-switch recognition no longer triggers on arbitrary numbers and units. Bare `\b5\d\d\b` and `\b(?:rpm|tpm)\b` were removed from `SWITCHABLE_MESSAGE_PATTERN`: 5xx matches only with context (`http|status|code|error`), and without context only when not followed by a unit (`ms|s|tokens|chars|bytes|kb|mb|px`); `rpm`/`tpm` require words like `limit|quota|exceeded|reached|throttled`. Tests cover "512 tokens", "500 ms", "rpm settings" and negative cases (Fixes: #653).
+- Fix (#652): `peerDependencies` for `@deepseek-ai/dsh-llm` extended with `>=0.3.0-alpha.1 <0.4.0-0` (Fixes: #652).
+- Chore (#654): removed the stale `fix/q19` worktree (proved via `merge-base --is-ancestor`), synced the root checkout to `main`; root-owned file drift recorded in #654 (Fixes: #654).
 
 ## 0.8.101 (2026-12-12)
 
-- Fix:  теперь покрывает предрелизы 0.3 явно (`>=0.2.1-rc.2 <0.4.0-0 || >=0.3.0-alpha.1 <0.4.0-0`). Прежний диапазон не включал `0.3.0-rc.1` по правилам semver для prerelease, из-за чего загрузчик dsh 0.3.0-rc.1 отсекал бандл.
+- Fix: `engines.dsh` now explicitly covers 0.3 pre-releases (`>=0.2.1-rc.2 <0.4.0-0 || >=0.3.0-alpha.1 <0.4.0-0`). The previous range did not include `0.3.0-rc.1` under semver prerelease rules, so the dsh 0.3.0-rc.1 loader rejected the bundle.
 
 ## 0.8.100 (2026-12-04)
 
-- UI: добавлена нативная ссылка `⭐ Star on GitHub` в футер карточки настроек (`.krot-foot`) с ключом `starCta` (`en`/`zh`). (Refs: #647)
+- UI: added a native `⭐ Star on GitHub` link to the settings card footer (`.krot-foot`) with the `starCta` locale key (`en`/`zh`) (Refs: #647).
 
 ## 0.8.99
 
-- Test: `persistence-287` и `wiring-607` убирают свои временные каталоги `krot-persist-*` и `krot-wiring-*` через `after()` — прогон больше не оставляет мусор в `/tmp` (Fixes: #643).
+- Test: `persistence-287` and `wiring-607` now remove their temporary `krot-persist-*` and `krot-wiring-*` directories via `after()` — runs no longer leave garbage in `/tmp` (Fixes: #643).
 
 ## 0.8.98 (2026-11-29)
 

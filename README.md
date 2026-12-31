@@ -8,7 +8,7 @@
   <a href="https://www.npmjs.com/package/@goodandready/dsh-key-rotation"><img src="https://img.shields.io/npm/v/@goodandready/dsh-key-rotation.svg?style=for-the-badge&color=6366f1&labelColor=1e1b4b" alt="npm version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/GooDAnDReaDY/dsh-key-rotation.svg?style=for-the-badge&color=10b981&labelColor=064e3b" alt="license"></a>
   <a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/DSH-Plugin-8b5cf6.svg?style=for-the-badge&labelColor=2e1065" alt="DSH Plugin"></a>
-  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node-20%2B-f59e0b.svg?style=for-the-badge&labelColor=451a03" alt="Node version"></a>
+  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node-18%2B-f59e0b.svg?style=for-the-badge&labelColor=451a03" alt="Node version"></a>
 </p>
 
 <!-- Showcase Link -->
@@ -265,6 +265,16 @@ Rules and limits worth knowing:
 * **Usage & Cost Reporting (`lib/usage-report.js`)**: Per-key daily request counters and estimated cost breakdown with one-click CSV/JSON export (`GET /dsh-key-rotation/usage`).
 * **Latency SLO & Histogram (`lib/histogram.js`)**: Tracks Time-To-First-Token (TTFT) and stream durations with health score degradation scoring (`0..100`).
 
+### 🎚️ 6. Adaptive TTFT & Stall Routing
+* **Per-key streaming telemetry (`lib/adaptive-latency.js`)**: records the time-to-first-token from the first content chunk (monotonic clock) and `StreamStallError` outcomes per key, then computes EWMA TTFT and stall rate over a sliding decay window.
+* **Opt-in modifier**: with `adaptiveLatencyRouting: true` (default `false`), keys whose EWMA TTFT exceeds `ttftDegradeThresholdMs` or that accumulate `adaptiveLatencyMinSamples` stalls move behind healthy keys. Cold start (fewer than `adaptiveLatencyMinSamples` samples) and non-streaming requests never degrade a key; the penalty fades as samples age out of `adaptiveLatencyWindowMs` or fresh fast samples lower the EWMA.
+* **Observability & display**: `/dsh-key-rotation/status` exposes per-key `ttftEwmaMs`, `stallRate`, `adaptivePenalized`, selection traces record `DEPRIORITIZED / ADAPTIVE_LATENCY`, and provider rows show TTFT/stall badges gated by `showLatencyIndicators` (independent of enabling the routing modifier).
+
+### 🎭 7. Shadow (Dry-Run) Policies
+* **Side-effect-free evaluation (`lib/shadow-policies.js`)**: `shadowPolicies.preemptiveYield`, `shadowPolicies.cascade`, and `shadowPolicies.budgetBlock` (all off by default) evaluate what a policy would do and record `SHADOW_PREEMPTIVE_YIELD`, `SHADOW_CASCADE`, or `SHADOW_BUDGET_HIT` in selection traces and per-provider `shadowHits` counters.
+* **No routing change**: shadow preemptive yield keeps the original candidate order, shadow cascade computes the fallback target without calling another provider or mutating routing state, and shadow budget block lets the request proceed (resolver and periodic budget sweep alike). Disabled shadow policies are byte-for-byte existing behavior.
+* **Status & display**: `/dsh-key-rotation/status` exposes `shadowPolicies` and `shadowHits` (process-lifetime counters, reset on restart); the provider row counter line is gated by `showShadowIndicators`.
+
 ---
 
 
@@ -276,7 +286,14 @@ The settings card includes an **Updater** section:
 2. **Update now** — `POST` with the same path installs the exact latest npm version through the standard `dsh plugin add` flow. The request is accepted only from loopback with a matching same-origin `Origin`/`Host` (and the dedicated header). Cross-origin or missing-origin POST is rejected with `403`.
 3. After a successful install the UI tells you to **restart DSH** so the new host code loads.
 
-No `--force`, no raw shell, no install from worktree/DEV paths. Update runs only after an explicit click.
+No `--force`, no raw shell, no install from worktree/DEV paths. Update runs only after an explicit click. The updater resolves the profile directory by the same rule as the DSH core (`DSH_HOME` when set, otherwise `~/.dsh`, then `profiles/<name>`), honors an explicit `DSH_PROFILE_DIR`, and disables automatic installation when a selected profile name conflicts with that directory's basename.
+
+### 🧭 9. QoS Lanes, Balance Auto-Drain, What-If Replay, Key Lifetime & Source Attribution
+- **QoS traffic lanes**: with `qosLanesEnabled: true`, requests are classified as `interactive`, `subagent` or `background` (from `qosLane`, subagent markers, initiator/source and tags). Interactive traffic gets `interactiveReservedKeysCount` reserved keys first and a protected share (`interactiveReservedRatio`, default 0.4) of RPM/TPM capacity. Background/subagent traffic uses shared keys only; when no interactive traffic is active and `shared-burst` is configured, free capacity can be borrowed. Throttled background work cascades to `backgroundCascadeTarget` (or configured `cascade`) or returns controlled `QOS_BACKGROUND_THROTTLED`; a single-key pool never deadlocks interactive traffic. `/status` exposes `qosLanes` counters and `/metrics` exports per-lane active/request/throttled/cascade counters.
+- **Automatic pre-drain on low balance**: opt-in `balanceAutoDrainEnabled` (default `false`). When a key's provider balance is below `balanceDrainMinUsd`, it enters reversible draining (`KeyDrainManager`) so active streams finish and new requests select other keys; top-up above threshold plus `balanceUndrainHysteresisUsd` auto-undrains when `balanceAutoUndrainOnTopUp` is enabled. `balanceProtectLastKey` skips draining the last working key when no cascade exists. Balance requests use `safeFetchJson` + DNS/SSRF validation and cached checks respect `balanceCheckIntervalMs` (minimum 300000 ms). Failures/null/unsupported responses are fail-safe (no drain). Manual `/balance` refreshes apply the same policy immediately from the fresh result. `BALANCE_LOW_DRAIN` is sent through the notify queue with daily dedupe; key cards and the header chip show the drain reason.
+- **What-If Replay**: selection traces capture a sanitized snapshot (opaque candidate ids, key tails, weights/tiers, cooldown/draining/expiry/active/p95/headroom state — never raw secrets). `POST /dsh-key-rotation/simulate` accepts `{ traceId, overrides: { strategy, weights, cascade, preemptiveSafetyMarginTokens, cooldownPeriodMs, ... } }` and returns `actual`, `simulated` and `changedSteps` offline with no network calls (captured FAILED steps are replayed as failures; `cooldownPeriodMs` adjusts existing cooldowns and simulated failure cooldowns); unknown/stale ids return `404 trace-not-found`. The trace panel adds a Replay / What-If button and an Escape-dismissible comparison modal with `en`/`zh` labels.
+- **Key TTL and cold canary probes**: per-key `expiresAt` and `rotateAfterDays` (aligned with `keys`) plus `expiryWarnDays` (default 7) produce effective expiry, `daysLeft`/`expirySoon` in `/status`, a warning badge in key rows and daily-deduped alerts at 7/3/1-day thresholds. Opt-in `canaryProbeEnabled` periodically probes up to two sleeping keys per tick (`canaryIdleThresholdMs`, `canaryIntervalMs`) with the free `/models` probe via `safeFetchJson` only; explicit `401`/`403` revokes the key and alerts via the notify queue, while transient/5xx/network errors never revoke. Timers are `unref()`ed and cleared on dispose.
+- **Safe source attribution**: `GET /dsh-key-rotation/usage` now accepts `groupBy=provider|source|model` (JSON or CSV); caller tags are normalized to allowlisted safe tags (`interactive`, `subagent[:role]`, `cron`, `background`, `plugin|role|tool|agent:<id>`; unknown/PII strings → `other`), capped at `MAX_ATTRIBUTION_SOURCES_PER_DAY` (overflow → `other`), and buckets record requests, input/output/cached tokens, 429/5xx errors and estimated cost with 30-day compaction and persistence. CSV output prefixes formula-leading values (`=`, `+`, `-`, `@`, including after leading whitespace) with an apostrophe; invalid `groupBy`/`days` return `400` and untrusted requests `403`. The provider card includes a compact usage group selector for CSV export.
 
 ## 🖥️ Rich Web GUI & Dashboard
 
@@ -295,6 +312,7 @@ Access full visual management under **Settings → Key Rotation** or via the Hea
 | **5-Second Undo Bar** | Non-destructive undo bar for accidental key or pool removals. |
 | **Model Sub-Pools & Token Quota Editing** | Maintain per-model key lists under each provider, with per-key token limits, live used/limit, percentage, remaining tokens and reset countdown. |
 | **Usage Analytics Chart** | Interactive breakdown of lifetime requests and daily trends per key. |
+| **Adaptive Latency & Shadow Controls** | Card settings for opt-in TTFT/stall adaptive routing and dry-run shadow policy toggles, plus per-key TTFT/stall badges and a per-provider shadow counter line (each indicator independently disableable). |
 
 ---
 
@@ -312,8 +330,8 @@ Access full visual management under **Settings → Key Rotation** or via the Hea
 
 ## Requirements
 
-- **DeepSeek Harness (DSH)**: `>=0.2.2-rc.1 <0.3.0-0`
-- **Node.js**: `>=20`
+- **DeepSeek Harness (DSH)**: `>=0.2.1-rc.2 <0.4.0-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`
+- **Node.js**: `>=18`
 - **Core Services**: `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-settings`, `@deepseek-ai/dsh-host-webserver`, `@deepseek-ai/dsh-session-projection`, `@deepseek-ai/dsh-credentials`
 
 ## 📦 Installation
@@ -357,10 +375,23 @@ dsh-key-rotation:
   quotaResetWindow:
     type: midnight_utc
     hour: 0
+  # Adaptive TTFT/stall routing (opt-in)
+  adaptiveLatencyRouting: false
+  ttftDegradeThresholdMs: 3000
+  stallPenaltyWeight: 1
+  adaptiveLatencyMinSamples: 3
+  adaptiveLatencyWindowMs: 900000
+  showLatencyIndicators: true
+  # Shadow policies (dry-run)
+  shadowPolicies:
+    preemptiveYield: false
+    cascade: false
+    budgetBlock: false
+  showShadowIndicators: true
   cascade:
     - provider: backup-provider-id
       model: your-backup-model-id
-  webhookUrl: "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
+  notifyWebhook: "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
   providers:
     - provider: your-primary-provider
       rpmLimit: 60
@@ -398,28 +429,116 @@ dsh-key-rotation:
 | `verboseLogging` | `boolean` | `false` | Per-request rotation logs (noisy; off by default). |
 | `showChatHeaderChip` | `boolean` | `true` | Show or hide the pool status button in conversation header toolbar (#25). |
 | `concurrencyLimit` | `number` | `0` (disabled) | Max concurrent in-flight streams per key (0 = unlimited). |
-| `quotaResetWindow` | `object` | `null` | Calendar reset alignment for both provider-reported quota cooldowns and local per-model token budgets (`midnight_utc`, `midnight_pst`, `rolling_24h`). |
+| `quotaResetWindow` | `object` | `{ type: 'midnight_utc', hour: 0 }` | Calendar reset alignment for both provider-reported quota cooldowns and local per-model token budgets (`midnight_utc`, `midnight_pst`, `rolling_24h`). |
+| `adaptiveLatencyRouting` | `boolean` | `false` | Opt-in TTFT/stall adaptive ordering: slow or stalling keys move behind healthy ones. |
+| `ttftDegradeThresholdMs` | `number` | `3000` | EWMA TTFT above this threshold penalizes a key once enough samples exist. |
+| `stallPenaltyWeight` | `number` | `1` | Weight of stream-stall rate in the adaptive penalty score (`0` disables the stall penalty). |
+| `adaptiveLatencyMinSamples` | `number` | `3` | Minimum samples before TTFT or stall degradation applies (cold-start safe). |
+| `adaptiveLatencyWindowMs` | `number` | `900000` | Sliding window/decay interval for per-key TTFT and stall samples. |
+| `showLatencyIndicators` | `boolean` | `true` | Show TTFT and stall badges in provider key rows (display only). |
+| `shadowPolicies` | `object` | `{preemptiveYield:false,cascade:false,budgetBlock:false}` | Dry-run policy evaluation: records shadow hits without reordering, blocking or cascading. |
+| `showShadowIndicators` | `boolean` | `true` | Show the shadow hit counter line in provider rows (display only). |
+| `providers[].adaptiveLatencyRouting` | `boolean` | inherits | Per-provider override for adaptive latency routing. |
+| `providers[].ttftDegradeThresholdMs` | `number` | inherits | Per-provider TTFT threshold override. |
+| `providers[].stallPenaltyWeight` | `number` | inherits | Per-provider stall penalty weight override. |
+| `providers[].adaptiveLatencyMinSamples` | `number` | inherits | Per-provider minimum sample override. |
+| `providers[].adaptiveLatencyWindowMs` | `number` | inherits | Per-provider decay window override. |
 | `cascade` | `array` | `[]` | Fallback provider chain when primary pool is completely exhausted. |
-| `webhookUrl` | `string` | `""` | Target URL for interactive Telegram, Discord, Slack, or generic alerts. |
+| `notifyWebhook` | `string` | `""` | Target URL for interactive Telegram, Discord, Slack, or generic alerts. |
 | `providers` | `array` | `[]` | List of `{ provider, keys, rpmLimit, tpmLimit, models }` definitions. |
 | `providers[].models` | `object` | `{}` | Per-model sub-pools: `{ <model>: { keys: [...], weights: [...], quotas: { <REF>: { tokenLimit } } } }`. A model pool may also use credentials the provider base pool does not list. |
 | `providers[].models.<model>.quotas` | `object` | `{}` | Local token budgets keyed by credential ref. Omit for unlimited. See [Per-Model Per-Key Token Quotas](#per-model-per-key-token-quotas). |
+
+#### Additional top-level settings
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `maxCooldownMs` | `number` | unset | Upper cap for per-key failure cooldowns (ms). |
+| `notifyThreshold` | `number` | `3` | Pool-exhaustion count before a webhook alert is sent. |
+| `selfHealCooldown` / `selfHealIdleMs` | `boolean` / `number` | `true` / `3600000` | Periodically lift cooldowns of idle keys; idle threshold in ms. |
+| `latencyEnabled` / `latencyWindow` | `boolean` / `number` | `true` / `200` | Record per-key latency histograms; sample window size. |
+| `rateLimitThreshold` / `proactiveRateLimitGuard` | `number` / `boolean` | `0.1` / `true` | Remaining-rate ratio and master switch for proactive rate-limit pausing. |
+| `selfHealingIntervalMinutes` | `number` | `30` | Self-heal probe interval in minutes. |
+| `routingStrategy` | `string` | `round-robin` | Default strategy: `round-robin`, `least-loaded`, `lowest-latency`, `sticky`, `tier-priority`. |
+| `rpmLimit` / `tpmLimit` | `number` | `0` / `0` | Default per-key RPM / TPM limits (0 = off). |
+| `webhookActionToken` | `string` | `""` | Secret token for interactive webhook callbacks (masked). |
+| `expiryWarnDays` | `number` | `7` | Warn when a key expires within this many days. |
+| `switchNotify` / `switchNotifyThrottleMs` | `boolean` / `number` | `false` / `60000` | Webhook on each key switch; minimum interval per provider (ms). |
+| `maxDurationMs` / `maxAttempts` | `number` | `0` / `0` | Per-request duration / attempt budgets (0 = unlimited). |
+| `persistenceEnabled` / `persistencePath` | `boolean` / `string` | `true` / `""` | Persist state across restarts; optional custom state file path. |
+| `proactiveHealthProbing` / `proactiveProbeIntervalMs` | `boolean` / `number` | `false` / `60000` | Periodic idle-key probes and interval (ms). |
+| `microThrottling` / `microThrottleMaxMs` | `boolean` / `number` | `false` / `1000` | Short wait instead of skip near window reset; max wait (ms). |
+| `earlyWarningNotify` / `earlyWarningKeyThreshold` | `boolean` / `number` | `false` / `0.25` | Webhook when healthy-key ratio drops below threshold. |
+| `warnBelowHealthy` | `number` | `0` | Low-health alert threshold (0 = off). |
+| `latencySloMs` | `number` | `0` | Latency SLO alert threshold in ms (0 = off). |
+| `stallDetectionEnabled` / `stallTimeoutMs` / `stallInitialTimeoutMs` | `boolean` / `number` / `number` | `true` / `15000` / `30000` | Stream stall watchdog and inter-chunk / first-chunk timeouts (ms). |
+| `preemptiveRotationEnabled` / `preemptiveSafetyMarginTokens` / `preemptiveSafetyMarginRequests` | `boolean` / `number` / `number` | `true` / `4000` / `2` | Pre-emptive yield before low remaining quota; token and request margins. |
+| `cacheAffinityEnabled` / `cacheAffinityTtlMs` / `cacheAffinityPrefixChars` | `boolean` / `number` / `number` | `true` / `300000` / `2048` | Prompt-prefix cache affinity, TTL and prefix length. |
+| `subagentPartitionsEnabled` / `subagentReservedKeysCount` / `subagentPartitionStrategy` / `subagentMaxConcurrencyPerKey` | `boolean` / `number` / `string` / `number` | `true` / `0` / `shared-burst` / `2` | Subagent partitions, reserved interactive keys, strategy, per-key cap. |
+| `qosLanesEnabled` / `interactiveReservedKeysCount` / `interactiveReservedRatio` | `boolean` / `number` / `number` | `false` / `1` / `0.4` | Enable QoS traffic lanes; reserved interactive keys and interactive quota share (0–0.95). |
+| `backgroundCascadeTarget` / `showQosIndicators` | `string` / `boolean` | `""` / `true` | Optional provider target for background lane cascade; QoS indicator display toggle. |
+| `balanceAutoDrainEnabled` / `balanceDrainMinUsd` / `balanceCheckIntervalMs` | `boolean` / `number` / `number` | `false` / `1` / `300000` | Auto-drain keys below USD threshold; cached balance check interval (min 300000 ms). |
+| `balanceAutoUndrainOnTopUp` / `balanceUndrainHysteresisUsd` / `balanceProtectLastKey` | `boolean` / `number` / `boolean` | `true` / `0.25` / `true` | Auto-undrain after top-up beyond hysteresis; keep last working key when no cascade. |
+| `canaryProbeEnabled` / `canaryIdleThresholdMs` / `canaryIntervalMs` | `boolean` / `number` / `number` | `false` / `604800000` / `3600000` | Cold canary probe for sleeping keys (free models probe; 401/403 revokes). |
+
+#### Provider entry fields
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `providers[].weights` / `tiers` | `number[]` | `[]` | Round-robin weights / priority tiers aligned with `keys`. |
+| `providers[].paused` / `revoked` | `boolean[]` | `[]` | Per-key paused / revoked flags aligned with `keys`. |
+| `providers[].expiresAt` | `(number\|string)[]` | `[]` | Per-key expiry timestamps/ISO dates aligned with `keys`. |
+| `providers[].tags` / `labels` | `string[]` | `[]` | Provider tags and key display labels. |
+| `providers[].pinnedRef` | `string` | `""` | Key ref preferred first. |
+| `providers[].costBudgetDaily` / `costBudgetWeekly` / `pauseOnBudget` | `number` / `number` / `boolean` | unset / unset / `false` | Daily/weekly USD cost budgets and pause-on-exceed toggle. |
+| `providers[].cooldownMs` / `maxCooldownMs` | `number` | inherits | Per-provider cooldown and upper cap (ms). |
+| `providers[].routingStrategy` | `string` | inherits | Per-provider routing strategy override. |
+| `providers[].proactiveRateLimitGuard` | `boolean` | inherits | Per-provider proactive rate-limit guard override. |
+| `providers[].rpmLimit` / `tpmLimit` | `number` | inherits | Per-provider per-key RPM / TPM limits. |
+| `providers[].stallDetectionEnabled` / `stallTimeoutMs` / `stallInitialTimeoutMs` | `boolean` / `number` / `number` | inherits | Per-provider stall watchdog overrides. |
+| `providers[].preemptiveRotationEnabled` / `preemptiveSafetyMarginTokens` / `preemptiveSafetyMarginRequests` | `boolean` / `number` / `number` | inherits | Per-provider pre-emptive yield overrides. |
+| `providers[].cacheAffinityEnabled` / `cacheAffinityTtlMs` / `cacheAffinityPrefixChars` | `boolean` / `number` / `number` | inherits | Per-provider cache affinity overrides. |
+| `providers[].subagentPartitionsEnabled` / `subagentReservedKeysCount` / `subagentPartitionStrategy` / `subagentMaxConcurrencyPerKey` | `boolean` / `number` / `string` / `number` | inherits | Per-provider subagent partition overrides. |
+| `providers[].models.<model>.keys` / `weights` | `string[]` / `number[]` | `[]` | Model sub-pool credentials and weights. |
+| `providers[].models.<model>.rpmLimit` / `tpmLimit` | `number` | inherits | Per-model per-key RPM / TPM limits. |
+| `providers[].rotateAfterDays` / `providers[].expiryWarnDays` | `number[]` / `number` | `[]` / inherits | Per-key rotation-age TTL aligned with `keys` and expiry warning window. |
+| `providers[].qosLanesEnabled` / `interactiveReservedKeysCount` / `interactiveReservedRatio` / `backgroundCascadeTarget` | `boolean` / `number` / `number` / `string` | inherits | Per-provider QoS lane overrides. |
+| `providers[].balanceAutoDrainEnabled` / `balanceDrainMinUsd` / `balanceCheckIntervalMs` / `balanceAutoUndrainOnTopUp` / `balanceUndrainHysteresisUsd` / `balanceProtectLastKey` | `boolean` / `number` / `number` / `boolean` / `number` / `boolean` | inherits | Per-provider balance auto-drain overrides. |
+| `providers[].canaryProbeEnabled` / `canaryIdleThresholdMs` / `canaryIntervalMs` | `boolean` / `number` / `number` | inherits | Per-provider cold canary probe overrides. |
 
 ---
 
 ## 🔌 HTTP Bridge API Reference
 
-All management routes require loopback authentication (`127.0.0.1` / `::1`) with same-origin validation:
+All management routes require loopback authentication (`127.0.0.1` / `::1`) with same-origin validation (unless noted as token-authenticated):
 
 | Route | Method | Description |
 |---|---|---|
-| `/dsh-key-rotation/status` | `GET` | Real-time health, keys, cooldowns. Since v0.8.0 also `providers[].circuit` and `meta` (`expectedClones`, `notifyQueue`). Model sub-pools appear as their own entries with an additive `model` field, and each key carries `modelQuota` (`null` = unlimited). |
-| `/dsh-key-rotation/config` | `GET` / `PUT` | Read and update active key rotation settings and provider pools. |
-| `/dsh-key-rotation/key` | `PUT` / `DELETE` | Add, update, or remove credentials in host storage and pool. |
-| `/dsh-key-rotation/reset` | `POST` | Instantly resets all cooldowns and restores all keys to `ready`. |
-| `/dsh-key-rotation/test-matrix` | `POST` | Triggers parallel health check across all configured keys and models. |
-| `/dsh-key-rotation/usage` | `GET` | Returns aggregated usage metrics in JSON or CSV format (`?format=csv`). |
-| `/dsh-key-rotation/webhook-action` | `POST` | Receives and executes interactive actions from Telegram/Slack callbacks (`Authorization: Bearer` or `X-Telegram-Bot-Api-Secret-Token`). |
+| `/dsh-key-rotation/status` | `GET` | Real-time health, keys, cooldowns. Since v0.8.0 also `providers[].circuit` and `meta` (`expectedClones`, `notifyQueue`). Model sub-pools appear as their own entries with an additive `model` field, and each key carries `modelQuota` (`null` = unlimited). Also exposes per-key `ttftEwmaMs`, `stallRate`, `adaptivePenalized`, `daysLeft`/`expirySoon`, `draining`/`drainReason`, per-provider adaptive settings, `shadowPolicies`, `shadowHits`, `qosLanes`, `attribution`, and the `showLatencyIndicators` / `showShadowIndicators` / `showQosIndicators` toggles. |
+| `/dsh-key-rotation/health` | `GET` | Liveness and aggregated health counters (draining keys and drain reasons included). |
+| `/dsh-key-rotation/usage` | `GET` | Aggregated usage metrics in JSON or CSV format (`?format=csv`); supports `days` (1–90), `format`, `provider`, and `groupBy=provider|source|model` (source/model attribution with tokens, cache, 429/5xx and cost; CSV provides injection protection). Invalid parameters return 400. |
+| `/dsh-key-rotation/snapshot` | `GET` / `POST` | Read a state snapshot or import a validated snapshot. |
+| `/dsh-key-rotation/config` | `GET` / `PUT` / `DELETE` | Read, update, or reset active key rotation settings and provider pools. |
+| `/dsh-key-rotation/key` | `PUT` / `DELETE` | Add, update, or remove credentials in host storage and pool (`GET` returns 403). |
+| `/dsh-key-rotation/reset` | `POST` | Instantly resets cooldowns, adaptive samples and pool errors, restoring keys to `ready`. |
+| `/dsh-key-rotation/import` | `POST` | Import provider pools from an HTTPS URL with SSRF/DNS validation (≤1 MiB). |
+| `/dsh-key-rotation/discover` | `GET` | Scan `~/.dsh/.credentials.yaml` and environment for unassigned keys. |
+| `/dsh-key-rotation/auto-import` | `POST` | Import discovered keys into provider pools. |
+| `/dsh-key-rotation/test` | `POST` | Probe a single key/model through the isolated sandbox runner. |
+| `/dsh-key-rotation/sandbox-cache` | `GET` | Read cached sandbox probe results. |
+| `/dsh-key-rotation/test-matrix` | `GET` / `POST` | Parallel health check across all configured keys and models. |
+| `/dsh-key-rotation/preset-limits` | `GET` / `POST` | Look up preset limits for known models. |
+| `/dsh-key-rotation/balance` | `GET` / `POST` | Read cached or refresh provider account balances. |
+| `/dsh-key-rotation/drain` | `GET` / `POST` / `DELETE` | Gracefully drain a key out of rotation without resetting active sessions. |
+| `/dsh-key-rotation/trace` | `GET` / `DELETE` | Read or clear key-selection traces. |
+| `/dsh-key-rotation/simulate` | `POST` | Simulate routing and failover decisions; with `{ traceId, overrides }` replays a sanitized selection trace offline and returns `actual`, `simulated` and `changedSteps` (`404 trace-not-found` for unknown/stale ids). |
+| `/dsh-key-rotation/diag` | `GET` / `POST` | Read or append runtime diagnostics buffer. |
+| `/dsh-key-rotation/metrics` | `GET` | Export performance and latency metrics. |
+| `/dsh-key-rotation/export` | `GET` / `POST` | Export masked or AES-256-GCM encrypted configuration. |
+| `/dsh-key-rotation/config-import` | `POST` | Import and decrypt configuration with validation. |
+| `/dsh-key-rotation/quick-action` | `POST` | Quick actions from chat: pin, pause, reset, skip. |
+| `/dsh-key-rotation/webhook-action` | `POST` | Receives and executes interactive actions from Telegram/Slack callbacks (`Authorization: Bearer` or `X-Telegram-Bot-Api-Secret-Token`, timing-safe). |
+| `/api/dsh-key-rotation/update` | `GET` / `HEAD` / `POST` | Read updater status (trusted loopback same-origin read guard) or install the exact latest version via the DSH CLI (`isTrustedUpdateRequest`). |
 
 ---
 
@@ -467,3 +586,5 @@ MIT © [GooDAnDReaDY](https://github.com/GooDAnDReaDY)
 - **Settings Architecture & UI**: Added native `settingsScope` snapshot reading/saving in settings card with graceful bridge fallback (#235).
 - **Localization (Changed in v0.8.2)**: Card uses `props.t` with `locale: NS`; plugin registers only `en`; no `settings.section` fallback and no bundled `ru`/`zh` tables (#236, #275, #277).
 - **Dead Code Purge**: Removed obsolete `mountDashboard` routine after header-chip migration (#240).
+
+- DeepSeek Harness (`dsh`), `engines.dsh`: `>=0.2.1-rc.2 <0.4.0-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`.

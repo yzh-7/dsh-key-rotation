@@ -8,7 +8,7 @@
   <a href="https://www.npmjs.com/package/@goodandready/dsh-key-rotation"><img src="https://img.shields.io/npm/v/@goodandready/dsh-key-rotation.svg?style=for-the-badge&color=6366f1&labelColor=1e1b4b" alt="npm version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/GooDAnDReaDY/dsh-key-rotation.svg?style=for-the-badge&color=10b981&labelColor=064e3b" alt="license"></a>
   <a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/DSH-Plugin-8b5cf6.svg?style=for-the-badge&labelColor=2e1065" alt="DSH Plugin"></a>
-  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node-20%2B-f59e0b.svg?style=for-the-badge&labelColor=451a03" alt="Node version"></a>
+  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/Node-18%2B-f59e0b.svg?style=for-the-badge&labelColor=451a03" alt="Node version"></a>
 </p>
 
 <!-- 展厅链接 -->
@@ -242,7 +242,24 @@ claude-sonnet 请求
 * 修改额度立即生效：把上限调到已用量之下会立刻变为已耗尽；调高则自动重新计算剩余量且不清空已用量；删除 `quotas.<REF>` 立即恢复为不限额。
 * 状态文件中只保存凭据 **ref** 与计数器，额度上限本身仍来自设置配置；磁盘中不会写入任何真实 API Key，状态接口也不会返回密钥值。
 
+### 🎚️ 6. TTFT 与流式卡顿自适应路由
+* **按密钥的流式遥测（`lib/adaptive-latency.js`）**：记录首个内容块的首 token 时间（单调时钟）和每个密钥的 `StreamStallError` 事件，并在滑动衰减窗口内计算 EWMA TTFT 与卡顿比例。
+* **可选修正策略**：当 `adaptiveLatencyRouting: true`（默认 `false`）时，EWMA TTFT 超过 `ttftDegradeThresholdMs` 或累计达到 `adaptiveLatencyMinSamples` 次卡顿的密钥会排到健康密钥之后。冷启动（样本少于 `adaptiveLatencyMinSamples`）与非流式请求不会降级密钥；随着样本超出 `adaptiveLatencyWindowMs` 窗口或出现新的快速响应，惩罚会自动衰减。
+* **可观测与显示**：`/dsh-key-rotation/status` 暴露每个密钥的 `ttftEwmaMs`、`stallRate`、`adaptivePenalized`；选择追踪记录 `DEPRIORITIZED / ADAPTIVE_LATENCY`；提供商行中的 TTFT/卡顿徽标由独立的 `showLatencyIndicators` 开关控制。
+
+### 🎭 7. Shadow（试运行）策略
+* **无副作用的评估（`lib/shadow-policies.js`）**：`shadowPolicies.preemptiveYield`、`shadowPolicies.cascade`、`shadowPolicies.budgetBlock`（默认全部关闭）会评估策略本应如何执行，并在选择追踪和提供商 `shadowHits` 计数器中记录 `SHADOW_PREEMPTIVE_YIELD`、`SHADOW_CASCADE` 或 `SHADOW_BUDGET_HIT`。
+* **不改变路由**：shadow preemptive yield 保持原始候选顺序；shadow cascade 只计算备用目标，不调用其他提供商、不修改路由状态；shadow budget block 让请求继续执行（解析器与周期性预算巡检均如此）。关闭 shadow 后行为与原有版本完全一致。
+* **状态与显示**：`/dsh-key-rotation/status` 暴露 `shadowPolicies` 与 `shadowHits`（进程生命周期计数，重启后清零）；提供商行的计数行由 `showShadowIndicators` 控制。
+
 ---
+
+### 🧭 9. QoS 通道、余额自动引流、What-If 重放、密钥 TTL 与来源归因
+- **QoS 流量通道**：启用 `qosLanesEnabled: true` 后，请求按 `qosLane`、子代理标记、`initiator`/`source` 与标签分类为 `interactive`、`subagent` 或 `background`。交互聊天优先使用 `interactiveReservedKeysCount` 个保留密钥并受 `interactiveReservedRatio`（默认 0.4）的 RPM/TPM 配额保护；后台/子代理只使用共享密钥，在无交互负载且为 `shared-burst` 时可借用空闲容量。超出后台限额时任务会级联到 `backgroundCascadeTarget`（或已配置 `cascade`），否则返回受控错误 `QOS_BACKGROUND_THROTTLED`；单密钥池不会让交互请求死锁。`/status` 暴露 `qosLanes`，`/metrics` 导出各通道 active/request/throttled/cascade 指标。
+- **低余额自动引流**：需显式开启 `balanceAutoDrainEnabled`（默认 `false`）。余额低于 `balanceDrainMinUsd` 时密钥进入可逆引流（`KeyDrainManager`）：活动流正常完成，新请求转向其它密钥；充值超过阈值并加上 `balanceUndrainHysteresisUsd` 后在 `balanceAutoUndrainOnTopUp` 开启时自动解除。`balanceProtectLastKey` 在无级联时保护最后一个可用密钥。余额查询通过 `safeFetchJson` 做 DNS/SSRF 校验并按 `balanceCheckIntervalMs`（最小 300000 ms）缓存；错误、`null` 或不支持提供商保持 fail-safe 不引流。手动刷新 `/balance` 也会立即按最新结果应用同一策略。`BALANCE_LOW_DRAIN` 经 notify queue 发送并按日去重；密钥卡片与顶栏芯片显示引流原因。
+- **What-If 重放**：选择追踪保存脱敏快照（不透明候选 id、key tail、权重/层级、cooldown/draining/expiry/active/p95/余量状态，不含原始密钥）。`POST /dsh-key-rotation/simulate` 接受 `{ traceId, overrides: { strategy, weights, cascade, preemptiveSafetyMarginTokens, cooldownPeriodMs, ... } }`，离线返回 `actual`、`simulated` 与 `changedSteps`，不发出网络请求（捕获的 `FAILED` 步骤会作为失败重放；`cooldownPeriodMs` 调整已有 cooldown 与模拟失败的 cooldown）；未知/过期 id 返回 `404 trace-not-found`。追踪面板提供 Replay / What-If 按钮和可按 Escape 关闭的对比面板，支持 `en`/`zh` 文案。
+- **密钥 TTL 与冷密钥金丝雀探测**：按密钥的 `expiresAt` 与 `rotateAfterDays`（与 `keys` 对齐）加上 `expiryWarnDays`（默认 7）生成有效到期时间，在 `/status` 暴露 `daysLeft`/`expirySoon`，密钥行显示预警徽章，并在 7/3/1 天阈值按日去重告警。可选的 `canaryProbeEnabled` 每个周期通过 `safeFetchJson` 用免费 `/models` 探测最多两个空闲密钥（`canaryIdleThresholdMs`、`canaryIntervalMs`）；明确 `401`/`403` 会吊销密钥并经 notify queue 告警，临时 5xx/网络错误绝不吊销。计时器均 `unref()` 并在 dispose 时清理。
+- **安全来源归因**：`GET /dsh-key-rotation/usage` 支持 `groupBy=provider|source|model`（JSON/CSV）；调用方标签被归一化为白名单安全标签（`interactive`、`subagent[:role]`、`cron`、`background`、`plugin|role|tool|agent:<id>`；未知/PII 字符串归入 `other`）并限制为 `MAX_ATTRIBUTION_SOURCES_PER_DAY`（溢出归入 `other`），桶记录请求数、输入/输出/缓存 token、429/5xx 与预估费用，保留 30 天压缩与持久化。CSV 对以 `=`、`+`、`-`、`@` 开头的值（包括前导空白之后）添加单引号防护；非法 `groupBy`/`days` 返回 `400`，非受信请求返回 `403`。提供商卡片新增紧凑的用量分组选择器用于 CSV 导出。
 
 ## 🖥️ Web GUI 控制台 (**设置 → 密钥轮换**)
 
@@ -257,6 +274,7 @@ claude-sonnet 请求
 | **批量 `.env` 导入** | 支持文件导入解析并自动填充至对应提供商池。 |
 | **5 秒撤销栏** | 误删密钥或提供商时提供 5 秒快速撤销操作。 |
 | **模型子池与 Token 额度编辑** | 在每个提供商下按模型维护凭据列表，并逐个设置 Token 额度；实时显示 `已用 / 上限`、百分比、剩余量与重置倒计时，未配置时显示 `不限额`。 |
+| **自适应延迟与影子策略控制** | 卡片中提供可选的 TTFT/卡顿自适应路由与 dry-run 影子策略开关，并在密钥行显示 TTFT/卡顿徽标、在提供商行显示影子计数（两个指示器均可独立关闭）。 |
 
 ---
 
@@ -272,10 +290,22 @@ claude-sonnet 请求
 
 ---
 
+### 🔁 8. 一键插件更新
+
+设置卡片包含 **Updater** 区块：
+
+1. **检查更新** — `GET /api/dsh-key-rotation/update` 返回 `currentVersion`、`latestVersion`、`updateAvailable`、`canAutoUpdate`（仅版本元数据）。
+2. **立即更新** — `POST` 同一路径通过标准 `dsh plugin add` 安装精确的 npm 版本；仅接受环回且同源 `Origin`/`Host` 匹配的请求，否则返回 `403`。
+3. 安装成功后 UI 会提示**重启 DSH**。
+
+不使用 `--force`、原始 shell 或 worktree/DEV 安装，且仅在显式点击后执行。更新器按与 DSH 核心相同的规则解析配置目录（`DSH_HOME`，否则 `~/.dsh`，再 `profiles/<name>`），尊重显式 `DSH_PROFILE_DIR`，并在所选配置名与目录 basename 冲突时禁用自动安装。
+
+---
+
 ## 环境要求
 
-- **DeepSeek Harness (DSH)**：`>=0.2.2-rc.1 <0.3.0-0`
-- **Node.js**：`>=20`
+- **DeepSeek Harness (DSH)**：`>=0.2.1-rc.2 <0.4.0-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`
+- **Node.js**：`>=18`
 - **核心服务**：`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-settings`、`@deepseek-ai/dsh-host-webserver`、`@deepseek-ai/dsh-session-projection`、`@deepseek-ai/dsh-credentials`
 
 ## 📦 安装指南
@@ -318,10 +348,23 @@ dsh-key-rotation:
   quotaResetWindow:
     type: midnight_utc
     hour: 0
+  # Adaptive TTFT/stall routing (opt-in)
+  adaptiveLatencyRouting: false
+  ttftDegradeThresholdMs: 3000
+  stallPenaltyWeight: 1
+  adaptiveLatencyMinSamples: 3
+  adaptiveLatencyWindowMs: 900000
+  showLatencyIndicators: true
+  # Shadow policies (dry-run)
+  shadowPolicies:
+    preemptiveYield: false
+    cascade: false
+    budgetBlock: false
+  showShadowIndicators: true
   cascade:
     - provider: backup-provider-id
       model: your-backup-model-id
-  webhookUrl: "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
+  notifyWebhook: "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>"
   providers:
     - provider: your-primary-provider
       rpmLimit: 60
@@ -345,6 +388,130 @@ dsh-key-rotation:
         - SECONDARY_API_KEY
         - SECONDARY_API_KEY_2
 ```
+
+### 参数参考
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `switchCodes` | `string[]` | `[QUOTA, RATE_LIMIT, ...]` | 立即触发故障转移的错误码列表。 |
+| `cooldownMs` | `number` | `60000`（1 分钟） | 密钥被隔离的基础冷却时长（毫秒）。 |
+| `circuitBreakerEnabled` | `boolean` | `true` | 启用按提供商的熔断器。 |
+| `circuitBreakerThreshold` | `number` | `5` | 连续失败达到该次数后熔断。 |
+| `circuitBreakerOpenMs` | `number` | `30000` | 熔断保持打开的时间（毫秒）。 |
+| `circuitBreakerHalfOpenProbes` | `number` | `1` | 半开状态允许的探测请求数。 |
+| `verboseLogging` | `boolean` | `false` | 每次轮换分发的详细日志（嘈杂；默认关闭）。 |
+| `showChatHeaderChip` | `boolean` | `true` | 在会话顶部工具栏显示或隐藏密钥池状态按钮。 |
+| `concurrencyLimit` | `number` | `0`（关闭） | 每个密钥的最大并发流数量（0 = 不限）。 |
+| `quotaResetWindow` | `object` | `{ type: 'midnight_utc', hour: 0 }` | 提供商配额冷却与本地模型 Token 预算的日历重置对齐（`midnight_utc`、`midnight_pst`、`rolling_24h`）。 |
+| `adaptiveLatencyRouting` | `boolean` | `false` | 可选的 TTFT/卡顿自适应排序：慢或卡顿的密钥排到健康密钥之后。 |
+| `ttftDegradeThresholdMs` | `number` | `3000` | EWMA TTFT 超过该阈值且样本足够时惩罚密钥。 |
+| `stallPenaltyWeight` | `number` | `1` | 自适应惩罚分中流式卡顿比例的权重（`0` 关闭卡顿惩罚）。 |
+| `adaptiveLatencyMinSamples` | `number` | `3` | 应用 TTFT 或卡顿降级前的最小样本数（冷启动安全）。 |
+| `adaptiveLatencyWindowMs` | `number` | `900000` | 每个密钥 TTFT/卡顿样本的滑动窗口与衰减间隔。 |
+| `showLatencyIndicators` | `boolean` | `true` | 在提供商密钥行显示 TTFT 与卡顿徽标（仅显示）。 |
+| `shadowPolicies` | `object` | `{preemptiveYield:false,cascade:false,budgetBlock:false}` | Dry-run 策略评估：记录影子命中而不重排、不拦截、不级联。 |
+| `showShadowIndicators` | `boolean` | `true` | 在提供商行显示影子计数行（仅显示）。 |
+| `providers[].adaptiveLatencyRouting` | `boolean` | 继承 | 提供商级自适应延迟路由覆盖。 |
+| `providers[].ttftDegradeThresholdMs` | `number` | 继承 | 提供商级 TTFT 阈值覆盖。 |
+| `providers[].stallPenaltyWeight` | `number` | 继承 | 提供商级卡顿惩罚权重覆盖。 |
+| `providers[].adaptiveLatencyMinSamples` | `number` | 继承 | 提供商级最小样本数覆盖。 |
+| `providers[].adaptiveLatencyWindowMs` | `number` | 继承 | 提供商级衰减窗口覆盖。 |
+| `cascade` | `array` | `[]` | 主池完全耗尽时的备用提供商链。 |
+| `notifyWebhook` | `string` | `""` | 交互式 Telegram、Discord、Slack 或通用告警的目标 URL。 |
+| `providers` | `array` | `[]` | `{ provider, keys, rpmLimit, tpmLimit, models }` 提供商配置列表。 |
+| `providers[].models` | `object` | `{}` | 按模型子池：`{ <model>: { keys: [...], weights: [...], quotas: { <REF>: { tokenLimit } } } }`。 |
+| `providers[].models.<model>.quotas` | `object` | `{}` | 以凭据 ref 为键的本地 Token 预算。省略表示不限额。 |
+
+#### 其他全局设置
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `maxCooldownMs` | `number` | 未设置 | 密钥冷却时间上限（毫秒）。 |
+| `notifyThreshold` | `number` | `3` | 触发耗尽 Webhook 告警的次数阈值。 |
+| `selfHealCooldown` / `selfHealIdleMs` | `boolean` / `number` | `true` / `3600000` | 定期解除空闲密钥冷却；空闲阈值（毫秒）。 |
+| `latencyEnabled` / `latencyWindow` | `boolean` / `number` | `true` / `200` | 记录每密钥延迟直方图；样本窗口大小。 |
+| `rateLimitThreshold` / `proactiveRateLimitGuard` | `number` / `boolean` | `0.1` / `true` | 剩余额度比例阈值与主动限流暂停总开关。 |
+| `selfHealingIntervalMinutes` | `number` | `30` | 自愈探测间隔（分钟）。 |
+| `routingStrategy` | `string` | `round-robin` | 默认策略：`round-robin`、`least-loaded`、`lowest-latency`、`sticky`、`tier-priority`。 |
+| `rpmLimit` / `tpmLimit` | `number` | `0` / `0` | 每密钥默认 RPM / TPM 限制（0 = 关闭）。 |
+| `webhookActionToken` | `string` | `""` | 交互式 Webhook 回调密钥令牌（脱敏）。 |
+| `expiryWarnDays` | `number` | `7` | 密钥到期前 N 天发出告警。 |
+| `switchNotify` / `switchNotifyThrottleMs` | `boolean` / `number` | `false` / `60000` | 切换密钥时发送 Webhook；每提供商最小间隔（毫秒）。 |
+| `maxDurationMs` / `maxAttempts` | `number` | `0` / `0` | 单请求时长 / 尝试次数预算（0 = 不限）。 |
+| `persistenceEnabled` / `persistencePath` | `boolean` / `string` | `true` / `""` | 跨重启持久化状态；可选状态文件路径。 |
+| `proactiveHealthProbing` / `proactiveProbeIntervalMs` | `boolean` / `number` | `false` / `60000` | 空闲密钥定期探测及间隔（毫秒）。 |
+| `microThrottling` / `microThrottleMaxMs` | `boolean` / `number` | `false` / `1000` | 窗口临近重置时短等待而非跳过；最大等待（毫秒）。 |
+| `earlyWarningNotify` / `earlyWarningKeyThreshold` | `boolean` / `number` | `false` / `0.25` | 健康密钥比例低于阈值时发送 Webhook。 |
+| `warnBelowHealthy` | `number` | `0` | 低健康度告警阈值（0 = 关闭）。 |
+| `latencySloMs` | `number` | `0` | 延迟 SLO 告警阈值（毫秒，0 = 关闭）。 |
+| `stallDetectionEnabled` / `stallTimeoutMs` / `stallInitialTimeoutMs` | `boolean` / `number` / `number` | `true` / `15000` / `30000` | 流卡顿看门狗及块间 / 首块超时（毫秒）。 |
+| `preemptiveRotationEnabled` / `preemptiveSafetyMarginTokens` / `preemptiveSafetyMarginRequests` | `boolean` / `number` / `number` | `true` / `4000` / `2` | 剩余配额不足时的预测性切换；Token 与请求余量。 |
+| `cacheAffinityEnabled` / `cacheAffinityTtlMs` / `cacheAffinityPrefixChars` | `boolean` / `number` / `number` | `true` / `300000` / `2048` | 提示词前缀缓存亲和、TTL 与前缀长度。 |
+| `subagentPartitionsEnabled` / `subagentReservedKeysCount` / `subagentPartitionStrategy` / `subagentMaxConcurrencyPerKey` | `boolean` / `number` / `string` / `number` | `true` / `0` / `shared-burst` / `2` | 子代理分区、交互保留密钥、策略及每密钥并发上限。 |
+| `qosLanesEnabled` / `interactiveReservedKeysCount` / `interactiveReservedRatio` | `boolean` / `number` / `number` | `false` / `1` / `0.4` | 启用 QoS 通道；交互保留密钥数与交互配额比例（0–0.95）。 |
+| `backgroundCascadeTarget` / `showQosIndicators` | `string` / `boolean` | `""` / `true` | 后台通道级联目标；QoS 指示显示开关。 |
+| `balanceAutoDrainEnabled` / `balanceDrainMinUsd` / `balanceCheckIntervalMs` | `boolean` / `number` / `number` | `false` / `1` / `300000` | 低余额自动引流（USD 阈值）；缓存检查间隔（最小 300000 ms）。 |
+| `balanceAutoUndrainOnTopUp` / `balanceUndrainHysteresisUsd` / `balanceProtectLastKey` | `boolean` / `number` / `boolean` | `true` / `0.25` / `true` | 充值后带滞回自动恢复；无级联时保护最后一个可用密钥。 |
+| `canaryProbeEnabled` / `canaryIdleThresholdMs` / `canaryIntervalMs` | `boolean` / `number` / `number` | `false` / `604800000` / `3600000` | 空闲密钥冷金丝雀探测（免费 `/models`；401/403 吊销）。 |
+
+#### 提供商条目字段
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `providers[].weights` / `tiers` | `number[]` | `[]` | 与 `keys` 对齐的轮询权重 / 优先级层级。 |
+| `providers[].paused` / `revoked` | `boolean[]` | `[]` | 与 `keys` 对齐的暂停 / 吊销标记。 |
+| `providers[].expiresAt` | `(number\|string)[]` | `[]` | 与 `keys` 对齐的过期时间戳/ISO 日期。 |
+| `providers[].tags` / `labels` | `string[]` | `[]` | 提供商标签与密钥标签。 |
+| `providers[].pinnedRef` | `string` | `""` | 优先选择的固定密钥 ref。 |
+| `providers[].costBudgetDaily` / `costBudgetWeekly` / `pauseOnBudget` | `number` / `number` / `boolean` | 未设置 / 未设置 / `false` | 每日/每周 USD 预算与超预算暂停开关。 |
+| `providers[].cooldownMs` / `maxCooldownMs` | `number` | 继承 | 提供商级冷却时间与上限（毫秒）。 |
+| `providers[].routingStrategy` | `string` | 继承 | 提供商级路由策略覆盖。 |
+| `providers[].proactiveRateLimitGuard` | `boolean` | 继承 | 提供商级主动限流保护覆盖。 |
+| `providers[].rpmLimit` / `tpmLimit` | `number` | 继承 | 提供商级每密钥 RPM / TPM 限制。 |
+| `providers[].stallDetectionEnabled` / `stallTimeoutMs` / `stallInitialTimeoutMs` | `boolean` / `number` / `number` | 继承 | 提供商级卡顿看门狗覆盖。 |
+| `providers[].preemptiveRotationEnabled` / `preemptiveSafetyMarginTokens` / `preemptiveSafetyMarginRequests` | `boolean` / `number` / `number` | 继承 | 提供商级预测性切换覆盖。 |
+| `providers[].cacheAffinityEnabled` / `cacheAffinityTtlMs` / `cacheAffinityPrefixChars` | `boolean` / `number` / `number` | 继承 | 提供商级缓存亲和覆盖。 |
+| `providers[].subagentPartitionsEnabled` / `subagentReservedKeysCount` / `subagentPartitionStrategy` / `subagentMaxConcurrencyPerKey` | `boolean` / `number` / `string` / `number` | 继承 | 提供商级子代理分区覆盖。 |
+| `providers[].models.<model>.keys` / `weights` | `string[]` / `number[]` | `[]` | 模型子池密钥与权重。 |
+| `providers[].models.<model>.rpmLimit` / `tpmLimit` | `number` | 继承 | 模型级每密钥 RPM / TPM 限制。 |
+| `providers[].rotateAfterDays` / `providers[].expiryWarnDays` | `number[]` / `number` | `[]` / 继承 | 按 `keys` 对齐的密钥轮换期限与到期预警窗口。 |
+| `providers[].qosLanesEnabled` / `interactiveReservedKeysCount` / `interactiveReservedRatio` / `backgroundCascadeTarget` | `boolean` / `number` / `number` / `string` | 继承 | 提供商级 QoS 通道覆盖。 |
+| `providers[].balanceAutoDrainEnabled` / `balanceDrainMinUsd` / `balanceCheckIntervalMs` / `balanceAutoUndrainOnTopUp` / `balanceUndrainHysteresisUsd` / `balanceProtectLastKey` | `boolean` / `number` / `number` / `boolean` / `number` / `boolean` | 继承 | 提供商级余额自动引流覆盖。 |
+| `providers[].canaryProbeEnabled` / `canaryIdleThresholdMs` / `canaryIntervalMs` | `boolean` / `number` / `number` | 继承 | 提供商级冷金丝雀探测覆盖。 |
+
+---
+
+## 🔌 HTTP Bridge API 参考
+
+所有管理接口均需要环回认证（`127.0.0.1` / `::1`）与同源校验（标注令牌认证的除外）：
+
+| 路由 | 方法 | 说明 |
+|---|---|---|
+| `/dsh-key-rotation/status` | `GET` | 实时健康、密钥与冷却快照。模型子池作为独立条目出现并带 `model` 字段，每个密钥含 `modelQuota`（`null` = 不限额）。同时暴露每个密钥的 `ttftEwmaMs`、`stallRate`、`adaptivePenalized`、`daysLeft`/`expirySoon`、`draining`/`drainReason`，提供商级自适应设置、`shadowPolicies`、`shadowHits`、`qosLanes`、`attribution`，以及 `showLatencyIndicators` / `showShadowIndicators` / `showQosIndicators` 开关。 |
+| `/dsh-key-rotation/health` | `GET` | 存活状态与聚合健康计数器（含引流密钥与原因）。 |
+| `/dsh-key-rotation/usage` | `GET` | JSON 或 CSV 格式的聚合用量指标（`?format=csv`）；支持 `days`（1–90）、`format`、`provider` 与 `groupBy=provider|source|model`（按来源/模型的 token、缓存、429/5xx 与费用归因；CSV 防注入）。非法参数返回 400。 |
+| `/dsh-key-rotation/snapshot` | `GET` / `POST` | 读取状态快照或导入经校验的快照。 |
+| `/dsh-key-rotation/config` | `GET` / `PUT` / `DELETE` | 读取、更新或重置当前轮换设置与提供商池。 |
+| `/dsh-key-rotation/key` | `PUT` / `DELETE` | 在宿主存储与密钥池中新增、更新或删除凭据（`GET` 返回 403）。 |
+| `/dsh-key-rotation/reset` | `POST` | 立即重置冷却、自适应样本与池错误，并将密钥恢复为 `ready`。 |
+| `/dsh-key-rotation/import` | `POST` | 从 HTTPS URL 导入提供商池，带 SSRF/DNS 校验（≤1 MiB）。 |
+| `/dsh-key-rotation/discover` | `GET` | 扫描 `~/.dsh/.credentials.yaml` 与环境变量中的未分配密钥。 |
+| `/dsh-key-rotation/auto-import` | `POST` | 将发现的密钥导入提供商池。 |
+| `/dsh-key-rotation/test` | `POST` | 通过隔离沙箱测试单个密钥/模型。 |
+| `/dsh-key-rotation/sandbox-cache` | `GET` | 读取缓存的沙箱探测结果。 |
+| `/dsh-key-rotation/test-matrix` | `GET` / `POST` | 对所有已配置密钥与模型执行并行健康检查。 |
+| `/dsh-key-rotation/preset-limits` | `GET` / `POST` | 查询已知模型的预设限制。 |
+| `/dsh-key-rotation/balance` | `GET` / `POST` | 读取缓存或刷新提供商账户余额。 |
+| `/dsh-key-rotation/drain` | `GET` / `POST` / `DELETE` | 优雅引流密钥，不重置活动会话。 |
+| `/dsh-key-rotation/trace` | `GET` / `DELETE` | 读取或清除密钥选择追踪。 |
+| `/dsh-key-rotation/simulate` | `POST` | 模拟路由与故障转移决策；传入 `{ traceId, overrides }` 时离线重放脱敏追踪快照并返回 `actual`、`simulated`、`changedSteps`（未知/过期 id 返回 `404 trace-not-found`）。 |
+| `/dsh-key-rotation/diag` | `GET` / `POST` | 读取或追加运行时诊断缓冲。 |
+| `/dsh-key-rotation/metrics` | `GET` | 导出性能与延迟指标。 |
+| `/dsh-key-rotation/export` | `GET` / `POST` | 导出脱敏或 AES-256-GCM 加密的配置。 |
+| `/dsh-key-rotation/config-import` | `POST` | 导入并解密配置，带校验。 |
+| `/dsh-key-rotation/quick-action` | `POST` | 聊天快捷操作：pin、pause、reset、skip。 |
+| `/dsh-key-rotation/webhook-action` | `POST` | 处理 Telegram/Slack 回调交互（`Authorization: Bearer` 或 `X-Telegram-Bot-Api-Secret-Token`，常数时间比较）。 |
+| `/api/dsh-key-rotation/update` | `GET` / `HEAD` / `POST` | 读取更新器状态（受信环回同源读取守卫）或通过 DSH CLI 安装精确最新版本（`isTrustedUpdateRequest`）。 |
 
 ---
 
